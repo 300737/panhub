@@ -1,59 +1,100 @@
-name: Sync upstream (merge from fixed upstream)
+name: Sync upstream
 
+# 定时把上游最新代码合并到本 fork。
+# - 默认 mode=stop: 自动合并不冲突的改动；一旦冲突就中止并报错，不会覆盖你的本地修改
+# - 手动触发时可选 theirs (冲突处取上游) / ours (冲突处保留本地)
 on:
   schedule:
-    - cron: "0 3 * * *" # 每天 03:00 UTC 运行
+    # 每 6 小时一次 (UTC)，分钟数按仓库错开，避免 40 个仓库同一时刻抢并发
+    - cron: '51 */6 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: '冲突处理方式'
+        required: false
+        default: 'stop'
+        type: choice
+        options:
+          - stop
+          - theirs
+          - ours
 
 permissions:
   contents: write
 
 concurrency:
-  group: sync-upstream
-  cancel-in-progress: false
+  group: sync-upstream-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   sync:
     runs-on: ubuntu-latest
-    env:
-      # 固定上游仓库与分支（按需改动）
-      UPSTREAM_REPO: wu529778790/panhub.shenzjd.com
-      UPSTREAM_BRANCH: main
-      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    timeout-minutes: 45
     steps:
-      - name: Checkout fork
+      - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: main
 
-      - name: Git identity
+      - name: Configure git
         run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-      - name: Add upstream and fetch
+      - name: Fetch upstream
         run: |
-          git remote add upstream https://github.com/${UPSTREAM_REPO}.git || git remote set-url upstream https://github.com/${UPSTREAM_REPO}.git
-          git fetch upstream --tags --prune
+          set -eu
+          git remote add upstream 'https://github.com/Apretend/panhub.git' 2>/dev/null || git remote set-url upstream 'https://github.com/Apretend/panhub.git'
+          git fetch --no-tags --prune upstream 'main'
+          echo "上游 HEAD: $(git rev-parse --short upstream/main)"
+          echo "本地 HEAD: $(git rev-parse --short HEAD)"
 
-      - name: Determine branches
-        id: b
+      - name: Merge upstream
+        id: merge
         run: |
-          local_default="${DEFAULT_BRANCH:-main}"
-          # 兜底：若无 origin/HEAD，尝试识别 main/master
-          if ! git rev-parse --verify "origin/$local_default" >/dev/null 2>&1; then
-            if git rev-parse --verify origin/main >/dev/null 2>&1; then local_default=main; else local_default=master; fi
+          set -eu
+          BASE="upstream/main"
+          MODE="${{ github.event.inputs.mode }}"
+          [ -z "$MODE" ] && MODE="stop"
+
+          if git merge-base --is-ancestor "$BASE" HEAD; then
+            echo "上游无新提交，无需同步"
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "local_default=$local_default" >> $GITHUB_OUTPUT
-          echo "upstream_default=${UPSTREAM_BRANCH}" >> $GITHUB_OUTPUT
 
-      - name: Merge upstream -> fork (no fast-forward)
+          case "$MODE" in
+            theirs) OPTS="-X theirs" ;;
+            ours)   OPTS="-X ours" ;;
+            *)      OPTS="" ;;
+          esac
+
+          if git merge $OPTS --no-edit "$BASE"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "已合并上游，模式=$MODE"
+          else
+            echo "::error::合并冲突，已中止（未改动你的代码）。冲突文件："
+            git diff --name-only --diff-filter=U || true
+            git merge --abort || true
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Push
+        if: steps.merge.outputs.merged == 'true'
         run: |
-          set -e
-          git checkout "${{ steps.b.outputs.local_default }}"
-          # 保留 fork 的提交，合并上游最新提交
-          git merge --no-edit "upstream/${{ steps.b.outputs.upstream_default }}"
-          git push origin "${{ steps.b.outputs.local_default }}"
+          set -eu
+          git push origin "HEAD:main"
+          echo "已推送: $(git rev-parse --short HEAD)"
 
-      - name: Sync tags
-        run: git push --tags origin
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### 上游同步结果"
+            echo ""
+            echo "- 上游: Apretend/panhub"
+            echo "- 分支: main <- main"
+            echo "- 合并: ${{ steps.merge.outputs.merged }}"
+          } >> "$GITHUB_STEP_SUMMARY"
